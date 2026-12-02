@@ -1,0 +1,394 @@
+"""Bounded UV generation with stage diagnostics and output-size padding budgets."""
+import json
+import math
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+import hou
+from hlod_progress_io import publish, read_progress
+
+
+def atomic(path, value):
+    temp = path.with_suffix('.tmp')
+    temp.write_text(json.dumps(value, allow_nan=False), encoding='utf-8')
+    temp.replace(path)
+
+
+def padding_pixels(minimum_resolution):
+    """Choose spacing once from the smallest intended output, before packing."""
+    return min(8.0, max(2.0, minimum_resolution / 128.0))
+
+
+def uv_area(prim):
+    uv = [v.attribValue('uv')[:2] for v in prim.vertices()]
+    # Translate before taking the determinant to retain precision at UV offsets.
+    return abs(sum((uv[i][0]-uv[0][0])*(uv[i+1][1]-uv[0][1]) -
+                   (uv[i+1][0]-uv[0][0])*(uv[i][1]-uv[0][1])
+                   for i in range(1, len(uv)-1))) * .5
+
+
+def uv_metrics(geo):
+    """Measure actual UV islands, retaining per-part costs for balanced pagination."""
+    prims = geo.prims()
+    parent = list(range(len(prims)))
+    edges, edge_counts, edge_lengths = {}, Counter(), {}
+    areas, surfaces, names = [], [], []
+    zero, nonfinite, outside = [], [], []
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for prim in prims:
+        vs = tuple(prim.vertices())
+        coords = [tuple(v.attribValue('uv')[:2]) for v in vs]
+        name = prim.attribValue('name')
+        names.append(name)
+        valid = all(math.isfinite(x) for uv in coords for x in uv)
+        if not valid:
+            nonfinite.append(prim.number())
+        if valid and any(x < -1e-5 or x > 1.00001 for uv in coords for x in uv):
+            outside.append(prim.number())
+        area = uv_area(prim) if valid else 0.0
+        if area == 0:
+            zero.append(prim.number())
+        areas.append(area)
+        pos = [v.point().position() for v in vs]
+        surfaces.append(sum((pos[i]-pos[0]).cross(pos[i+1]-pos[0]).length()*.5
+                            for i in range(1, len(pos)-1)))
+        if not valid:
+            continue
+        keys = [(v.point().number(),) + uv for v, uv in zip(vs, coords)]
+        for i in range(len(keys)):
+            key = (name, tuple(sorted((keys[i], keys[(i+1) % len(keys)]))))
+            edge_counts[key] += 1
+            edge_lengths[key] = math.dist(coords[i], coords[(i+1) % len(keys)])
+            if key in edges:
+                parent[root(prim.number())] = root(edges[key])
+            else:
+                edges[key] = prim.number()
+    islands, parts = {}, {}
+    for i, area in enumerate(areas):
+        island = islands.setdefault(root(i), [0.0, 0.0])
+        island[0] += area
+        island[1] += surfaces[i]
+        part = parts.setdefault(names[i], {'name': names[i], 'triangles': 0, 'islands': 0,
+                                          'uvArea': 0.0, 'uvPerimeter': 0.0})
+        part['triangles'] += 1
+        part['uvArea'] += area
+    for index in islands:
+        parts[names[index]]['islands'] += 1
+    for edge, count in edge_counts.items():
+        if count == 1:
+            parts[edge[0]]['uvPerimeter'] += edge_lengths[edge]
+    result = {'triangles': len(prims), 'islands': len(islands), 'uvAreaSum': sum(areas),
+              'zeroAreaCount': len(zero), 'zeroAreaFaces': zero[:32],
+              'nonFiniteCount': len(nonfinite), 'outOfAtlasCount': len(outside),
+              'perPart': list(parts.values())}
+    return result, list(islands.values())
+
+
+def normalize_island_areas(flat_geo):
+    """Give each UV chart its share of 3D surface area before packing.
+
+    UV Flatten may return nonzero, consistently oriented charts with extremely
+    different scales. Normalizing explicitly avoids relying on UV Layout's
+    implicit area correction for those inputs. Only vertex UV values change.
+    """
+    geo = hou.Geometry()
+    geo.merge(flat_geo)
+    prims = geo.prims()
+    parent = list(range(len(prims)))
+    edges = {}
+    chart_attribute = geo.findPrimAttrib('hlod_uv_chart')
+    separators = geo.findEdgeGroup('hlod_uv_seams') or geo.createEdgeGroup('hlod_uv_seams')
+    original_cuts = {tuple(sorted(p.number() for p in edge.points())) for edge in separators.edges()}
+    physical_edges = {}
+    def root(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+    for prim in prims:
+        vertices = tuple(prim.vertices())
+        keys = [(v.point().number(),) + tuple(v.attribValue('uv')[:2]) for v in vertices]
+        for edge_index, (a, b) in enumerate(zip(keys, keys[1:] + keys[:1])):
+            previous_chart = prim.attribValue(chart_attribute) if chart_attribute is not None else 0
+            key = (prim.attribValue('name'), previous_chart, tuple(sorted((a, b))))
+            physical_key = tuple(sorted((a[0], b[0])))
+            if physical_key in physical_edges and physical_edges[physical_key] != key:
+                separators.add(prim.edges()[edge_index])
+            else:
+                physical_edges[physical_key] = key
+            if physical_key in original_cuts:
+                continue
+            if key in edges:
+                parent[root(prim.number())] = root(edges[key])
+            else:
+                edges[key] = prim.number()
+    groups = {}
+    for prim in prims:
+        groups.setdefault(root(prim.number()), []).append(prim)
+    if chart_attribute is None:
+        chart_attribute = geo.addAttrib(hou.attribType.Prim, 'hlod_uv_chart', 0)
+    charts = []
+    for chart_index, faces in enumerate(groups.values()):
+        for face in faces:
+            face.setAttribValue(chart_attribute, chart_index)
+        area = sum(uv_area(face) for face in faces)
+        surface = sum(face.intrinsicValue('measuredarea') for face in faces)
+        if not math.isfinite(area) or not math.isfinite(surface) or area <= 0 or surface <= 0:
+            raise ValueError('Invalid UV chart area before normalization on ' + faces[0].attribValue('name'))
+        charts.append((faces, area, surface))
+    total_uv = sum(area for _, area, _ in charts)
+    total_surface = sum(surface for _, _, surface in charts)
+    before, after, scales = [], [], []
+    uv_values = list(geo.vertexFloatAttribValues('uv'))
+    changes = list(uv_values)
+    for faces, area, surface in charts:
+        share = surface / total_surface
+        scale = math.sqrt(share / area)
+        vertices = [v for face in faces for v in face.vertices()]
+        indices = [v.linearNumber()*3 for v in vertices]
+        center = [(min(uv_values[i+k] for i in indices) + max(uv_values[i+k] for i in indices)) * .5 for k in (0, 1)]
+        for i in indices:
+            changes[i] = (uv_values[i]-center[0])*scale
+            changes[i+1] = (uv_values[i+1]-center[1])*scale
+        before.append((area/total_uv) / share)
+        scales.append(scale)
+    geo.setVertexFloatAttribValues('uv', changes)
+    for faces, area, surface in charts:
+        after.append(sum(uv_area(face) for face in faces) / (surface/total_surface))
+    return geo, {'islands': len(charts), 'islandAttribute': 'hlod_uv_chart', 'separatorEdges': len(separators.edges()), 'surfaceArea': total_surface,
+                 'uvAreaBefore': total_uv, 'uvAreaAfter': sum(uv_area(p) for p in prims),
+                 'relativeAreaRatioBefore': {'min': min(before, default=1), 'max': max(before, default=1)},
+                 'relativeAreaRatioAfter': {'min': min(after, default=1), 'max': max(after, default=1)},
+                 'scaleMin': min(scales, default=1), 'scaleMax': max(scales, default=1)}
+
+
+def repair_uv(flat_geo, bad_ids):
+    geo = hou.Geometry()
+    geo.merge(flat_geo)
+    for slot, index in enumerate(sorted(bad_ids)):
+        t = geo.prim(index)
+        vs = tuple(t.vertices())
+        if len(vs) != 3:
+            raise ValueError('Expected a triangle for UV repair')
+        pos = [tuple(v.point().position()) for v in vs]
+        def sub(a, b): return tuple(x-y for x, y in zip(a, b))
+        def dot(a, b): return sum(x*y for x, y in zip(a, b))
+        es = [sub(pos[(i+1) % 3], pos[i]) for i in range(3)]
+        i = max(range(3), key=lambda j: dot(es[j], es[j]))
+        a, b, c = vs[i], vs[(i+1) % 3], vs[(i+2) % 3]
+        edge, delta = es[i], sub(pos[(i+2) % 3], pos[i])
+        length2 = dot(edge, edge)
+        cross = tuple(edge[(k+1) % 3]*delta[(k+2) % 3] -
+                      edge[(k+2) % 3]*delta[(k+1) % 3] for k in range(3))
+        if not length2 or not dot(cross, cross):
+            raise ValueError('Zero 3D area on ' + str(index))
+        origin = -2.0 - 3.0*slot
+        a.setAttribValue('uv', (origin, 0.0, 0.0))
+        b.setAttribValue('uv', (origin+1.0, 0.0, 0.0))
+        c.setAttribValue('uv', (origin+dot(delta, edge)/length2,
+                               dot(cross, cross)**.5/length2, 0.0))
+    return geo
+
+
+def run(config_path):
+    cfg = json.loads(Path(config_path).read_text(encoding='utf-8'))
+    report_path = Path(cfg['report'])
+    minimum = cfg['minimumResolution']
+    gap = float(cfg.get('paddingPixelsAtMinimum', padding_pixels(minimum)))
+    if not math.isfinite(gap) or gap <= 0 or minimum <= 0 or minimum > cfg['resolution']:
+        raise ValueError('Invalid minimum output resolution or UV padding budget')
+    padding = gap * cfg['resolution'] / minimum
+    report = {'algorithm': 'topology-area-flatten-v4', 'state': 'running',
+              'resolution': cfg['resolution'], 'minimumResolution': minimum,
+              'paddingPixelsAtMinimum': gap, 'paddingAtBake': padding, 'timings': {},
+              'flattenMethod': 'scp', 'alignmentFallback': False}
+    atomic(report_path, report)
+    def stage(label, error_kind):
+        report.update(stage=label, stageStarted=time.time(), errorKind=error_kind)
+        atomic(report_path, report)
+        state = read_progress(Path(cfg['progress']))
+        if state is not None:
+            state.update(phase=label, stepStarted=report['stageStarted'])
+            publish(Path(cfg['progress']), state)
+        print(label, flush=True)
+    def cook(node, label, error_kind):
+        stage(label, error_kind)
+        started = time.monotonic()
+        try:
+            node.cook(force=True)
+            if node.errors():
+                raise RuntimeError(str(node.errors()))
+        finally:
+            report['timings'][label] = time.monotonic() - started
+            atomic(report_path, report)
+    def measure(node, name):
+        metrics, islands = uv_metrics(node.geometry())
+        report[name] = metrics
+        report.setdefault(name+'History', []).append({key: metrics[key] for key in
+            ('triangles', 'islands', 'uvAreaSum', 'zeroAreaCount', 'nonFiniteCount', 'outOfAtlasCount')})
+        if name == 'flatten':
+            report['perPart'] = metrics['perPart']
+            report['paddingDiskAreaIndicator'] = metrics['islands'] * math.pi * (gap/minimum/2)**2
+            report['paddingIndicatorIsCapacityProof'] = False
+        atomic(report_path, report)
+        return metrics, islands
+    container = hou.node('/obj').createNode('geo', 'HLOD_UV')
+    source = container.createNode('file', 'reduced_input', exact_type_name=True)
+    source.parm('file').set(cfg['input'])
+    cook(source, 'UV 输入几何检查', 'input_geometry')
+    source_geo = source.geometry()
+    invalid = []
+    for prim in source_geo.prims():
+        points = [v.point().position() for v in prim.vertices()]
+        if len(points) != 3 or any(not math.isfinite(x) for p in points for x in p):
+            invalid.append(prim.number())
+        elif (points[1]-points[0]).cross(points[2]-points[0]).length() == 0:
+            invalid.append(prim.number())
+    report['input'] = {'triangles': len(source_geo.prims()), 'points': len(source_geo.points()),
+                       'invalid3DAreaCount': len(invalid), 'invalidFaces': invalid[:32]}
+    atomic(report_path, report)
+    if invalid:
+        raise RuntimeError('Invalid input geometry on face %d; repair the source mesh before UV layout' % invalid[0])
+    seams = container.createNode('uvautoseam', 'auto_seams', exact_type_name=True)
+    seams.setInput(0, source)
+    seams.setParms({'graintol': .3, 'mergethreshold': .7})
+    flat = container.createNode('uvflatten::3.0', 'flatten', exact_type_name=True)
+    flat.setInput(0, seams)
+    flat.setParms({'seamgroup': 'seams', 'layoutseamgroup': 'seams', 'manuallayout': 1})
+    repaired_ids = set()
+    def flatten(abf=False):
+        if abf:
+            flat.parm('method').set('abf')
+            report['flattenMethod'] = 'abf'
+        cook(flat, 'UV Flatten ABF' if abf else 'UV AutoSeam + Flatten', 'flatten_error')
+        metrics, _ = measure(flat, 'flatten')
+        if metrics['nonFiniteCount']:
+            report['errorKind'] = 'flatten_degenerate'
+            atomic(report_path, report)
+            raise RuntimeError('Non-finite UV after flatten; subdivision cannot repair this chart')
+        flat.geometry().saveToFile(cfg['flattened'])
+        return metrics
+    metrics = flatten()
+    if metrics['zeroAreaCount']:
+        metrics = flatten(True)
+    flat_input = flat
+    if metrics['zeroAreaCount']:
+        report['errorKind'] = 'flatten_degenerate'
+        atomic(report_path, report)
+        if not cfg.get('repairThinFaces') or metrics['zeroAreaCount'] > min(32, max(2, metrics['triangles']//100)):
+            raise RuntimeError('Zero-area UV before layout on face %d; inspect the flattened mesh' % metrics['zeroAreaFaces'][0])
+        repaired_ids.update(metrics['zeroAreaFaces'])
+        repaired = repair_uv(flat.geometry(), repaired_ids)
+        repaired.saveToFile(cfg['flattened'])
+        flat_input = container.createNode('file', 'repaired_flatten')
+        flat_input.parm('file').set(cfg['flattened'])
+        metrics, _ = measure(flat_input, 'flatten')
+        if metrics['zeroAreaCount'] or metrics['nonFiniteCount']:
+            raise RuntimeError('UV projection repair remained degenerate before layout')
+    layout = container.createNode('uvlayout::3.0', 'layout', exact_type_name=True)
+    normalized = container.createNode('file', 'area_normalized_flatten')
+    normalized_path = str(Path(cfg['flattened']).with_suffix('.area.bgeo.sc'))
+    def prepare_layout(input_node):
+        stage('UV 岛表面积归一化', 'area_normalization')
+        started = time.monotonic()
+        geometry, metrics = normalize_island_areas(input_node.geometry())
+        geometry.saveToFile(normalized_path)
+        normalized.parm('file').set(normalized_path)
+        normalized.parm('reload').pressButton()
+        metrics['seconds'] = time.monotonic()-started
+        report['timings']['UV 岛表面积归一化'] = metrics['seconds']
+        report['areaNormalization'] = metrics
+        report.setdefault('areaNormalizationHistory', []).append(metrics)
+        layout.setInput(0, normalized)
+        atomic(report_path, report)
+    prepare_layout(flat_input)
+    layout.setParms({'padding': padding, 'resolution': 'custom', 'customresolution': cfg['resolution'],
+                     'correctareas': 0, 'packincavities': 0, 'iterations': 1,
+                     'useislandattr': 1, 'islandattr': 'hlod_uv_chart', 'separatoredges': 'hlod_uv_seams'})
+    layout.setDisplayFlag(True)
+    hou.hipFile.save(cfg['hip'])
+    def pack(label):
+        cook(layout, label, 'layout_error')
+        return measure(layout, 'layout')[0]
+    packed = pack('UV Layout（按最小成品间距）')
+    if packed['zeroAreaCount']:
+        layout.parm('axisalignislands').set(0)
+        report['alignmentFallback'] = True
+        packed = pack('UV Layout 重试（关闭岛轴对齐）')
+        hou.hipFile.save(cfg['hip'])
+    if packed['zeroAreaCount'] and report['flattenMethod'] != 'abf':
+        metrics = flatten(True)
+        if metrics['zeroAreaCount']:
+            report['errorKind'] = 'flatten_degenerate'
+            atomic(report_path, report)
+            raise RuntimeError('Zero-area UV before layout on face %d after ABF' % metrics['zeroAreaFaces'][0])
+        prepare_layout(flat)
+        packed = pack('UV Layout retry (ABF, no axis alignment)')
+        hou.hipFile.save(cfg['hip'])
+    if cfg.get('repairThinFaces') and packed['zeroAreaCount']:
+        original = layout.inputs()[0].geometry().freeze()
+        for attempt in range(2):
+            bad = {t.number() for t in layout.geometry().prims() if uv_area(t) == 0}
+            if not bad or bad.issubset(repaired_ids) or len(repaired_ids | bad) > min(32, max(2, len(original.prims())//100)):
+                break
+            repaired_ids.update(bad)
+            repaired = repair_uv(original, repaired_ids)
+            repaired_path = str(Path(cfg['flattened']).with_suffix('.repair.bgeo.sc'))
+            repaired.saveToFile(repaired_path)
+            fixed = container.createNode('file', 'repaired_faces')
+            fixed.parm('file').set(repaired_path)
+            prepare_layout(fixed)
+            measure(fixed, 'flatten')
+            packed = pack('UV Layout: repack repaired faces ' + str(len(repaired_ids)))
+            hou.hipFile.save(cfg['hip'])
+    report['reprojectedFaces'] = sorted(repaired_ids)
+    report['errorKind'] = 'validation'
+    atomic(report_path, report)
+    if packed['triangles'] != len(source_geo.prims()):
+        raise RuntimeError('UV stage changed primitive count')
+    if packed['nonFiniteCount'] or packed['outOfAtlasCount']:
+        raise RuntimeError('Non-finite or out-of-atlas UV')
+    if packed['zeroAreaCount']:
+        report['errorKind'] = 'flatten_degenerate' if report['flatten']['zeroAreaCount'] else 'layout_collapse'
+        atomic(report_path, report)
+        prim = layout.geometry().prim(packed['zeroAreaFaces'][0])
+        raise RuntimeError('Zero-area UV on %s, face %d after %s layout (axis alignment: %s)' %
+                           (prim.attribValue('name'), prim.number(), report['flattenMethod'], layout.parm('axisalignislands').evalAsString()))
+    packed, islands = uv_metrics(layout.geometry())
+    total_surface = sum(v[1] for v in islands)
+    report.update(islands=packed['islands'], triangles=packed['triangles'], uvAreaSum=packed['uvAreaSum'],
+                  sizes=[], overlapCheck='not performed; packing validity is delegated to UV Layout')
+    for size in sorted(set([64, 128, 256, 512, cfg['resolution'], minimum])):
+        if size > cfg['resolution']:
+            continue
+        small = [v for v in islands if v[0]*size*size < 1]
+        report['sizes'].append({'resolution': size, 'paddingPixels': padding*size/cfg['resolution'],
+                               'subpixelIslands': len(small),
+                               'subpixelSurfaceFraction': sum(v[1] for v in small)/max(total_surface, 1e-30),
+                               'spacingBudgetSupported': size >= minimum})
+    layout.geometry().saveToFile(cfg['output'])
+    report.update(state='complete', errorKind=None)
+    atomic(report_path, report)
+    smallest = next(x for x in report['sizes'] if x['resolution'] == minimum)
+    if smallest['subpixelIslands']:
+        print('UV QUALITY WARNING: %d/%d islands below one pixel at %d; inspect %s before producing smaller textures.' %
+              (smallest['subpixelIslands'], len(islands), minimum, report_path), flush=True)
+    print('UV_COMPLETE ' + json.dumps(report['timings']), flush=True)
+
+
+if __name__ == '__main__':
+    try:
+        run(sys.argv[1])
+    except Exception as error:
+        cfg = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+        path = Path(cfg['report'])
+        report = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+        report.update(state='failed', error=str(error))
+        report.setdefault('errorKind', 'configuration')
+        atomic(path, report)
+        raise
